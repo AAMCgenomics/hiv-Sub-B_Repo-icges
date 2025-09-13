@@ -1,87 +1,244 @@
 rule all:
     input:
-        auspice_json = "auspice/sub_b_hiv.json",
+        "auspice/auspice.json"
+#        "results/traits.json"
+#        "data/sequences_renamed.fasta",
+#        "data/metadata.tsv",
+#        "results/filtered.fasta",
+#        "results/alignment.fasta",
+#        "results/masked.fasta",
+#        "results/sequence_index.tsv"
 
 input_fasta = "data/sequences.fasta",
-input_metadata = "data/metadata.tsv",
-dropped_strains = "config/dropped_strains.txt",
+annotation_gff3 = "config/genome_annotation.gff3",
+pjsonfile = "config/pathogen.json",
+maskingfile = "config/mask_for_tree.bed"
+#input_metadata = "data/metadata.tsv",
+#dropped_strains = "config/dropped_strains.txt",
+exclude_sequences = "config/exclude.txt"
 reference = "config/reference.fasta",
-annotations = "config/reference.gb"
 colors = "config/colors.tsv",
 lat_longs = "config/lat_longs.tsv",
 auspice_config = "config/auspice_config.json"
 
-rule download:
-    """
-    Downloading sequences and metadata from data.nextstrain.org
-    """
-    output:
-        sequences="data/sequences.fasta"
-    params:
-        sequences_url="https://raw.githubusercontent.com/AAMCgenomics/testdata/refs/heads/main/HIV1_NXT_2021_genome_DNA.fasta"
-    log:
-        "logs/download.txt",
-    benchmark:
-        "benchmarks/download.txt"
-    shell:
-        r"""
-        exec &> >(tee {log:q})
 
-        curl -fsSL --compressed {params.sequences_url:q} --output {output.sequences:q}
-        """
+genes = ["pro", "RT-p66", "RT-p51", "INT",
+         "p17", "p24", "p2", "p7", "p1", "p6",
+         "vif", "vpr", "tat",  "rev", "vpu",
+         "gp120", "gp41", "nef"]
 
-rule make_metadata:
+
+rule make_metadata_and_index_seqs:
     message: """pull metadata from description of sequences"""
     input:
-        "data/sequences.fasta"
+        sequences = input_fasta
     output:
-        "results/metadata.tsv"
-    run:
-        from Bio import SeqIO
-        import pandas as pd
-        metadata = [{'strain':'NC_001802','subtype':'B', 'country':'FR', 'date':1983, 'accession':'NC_001802', 'name':"HXB2_reference", 'Origin':"Other"}]
-        fields = {'strain': -1, 'subtype': 0, 'country': 1, 'date': 2, 'accession': -1,  'name': [3, -1], 'country': 1}
-        accessions = {metadata[0]['strain']}
-        for fname in input:
-            for record in SeqIO.parse(fname, "fasta"):
-                entries = record.id.split(".")
-                if len(entries)<5:
-                    print(entries)
-                    continue
-                datum = {k: entries[v] if type(v)==int else '.'.join(entries[v[0]:v[1]]) for k, v in fields.items()}
-                subtype = datum['subtype']
-                if subtype in subtypes_to_exclude:
-                    continue
-
-                if '_' in subtype:
-                    datum['subtype'] = 'CRF'+subtype
-                elif subtype not in subtypes_to_include:
-                    datum['subtype'] = 'other'
-                try:
-                    if datum['date']< '30':
-                        datum['date'] = 2000 + int(datum['date'])
-                    else:
-                        datum['date'] = 1900 + int(datum['date'])
-                except:
-                    datum['date'] = None
-                try:
-                    if datum['country'] == 'PA' :
-                        datum['Origin'] = 'Panama'
-                    else:
-                        datum['Origin'] = 'Other'
-                except:
-                    datum['Origin'] = None
-                if datum['strain'] in accessions:
-                    continue
-                accessions.add(datum['strain'])
-                metadata.append(datum)
-        pd.DataFrame(metadata).to_csv(output[0], sep='\t', index=False)
-
-
-rule clean:
-    message: "Removing directories: {params}"
-    params:
-        "results ",
-        "auspice"
+        metadata = "data/metadata.tsv" ,
+        sequence_index = "results/sequence_index.tsv"
     shell:
-        "rm -rfv {params}"
+        """
+        python scripts/get_meta_from_fastaname.py --fasta {input.sequences} --output {output.metadata}
+        augur index \
+            --sequences {input.sequences} \
+            --output {output.sequence_index}        
+        """
+        
+rule rename_sequences:
+    message: """pull metadata from description of sequences"""
+    input:
+        sequences = input_fasta,
+        exclude =  exclude_sequences
+    output:
+        renamed = "data/sequences_renamed.fasta"
+    shell:
+        """
+        python scripts/rename_fastas.py --sequences  {input.sequences} --exclude {input.exclude} --output  {output.renamed}
+        """
+
+
+rule filter:
+    message:
+        """
+        Filtering to
+          - {params.sequences_per_group} sequence(s) per {params.group_by!s}
+          - from {params.min_date} onwards
+          - excluding strains in {input.exclude}
+        """
+    input:
+        sequences = "data/sequences_renamed.fasta",
+        sequence_index = "results/sequence_index.tsv",
+        metadata = "data/metadata.tsv",
+        exclude = exclude_sequences
+    output:
+        sequences = "results/filtered.fasta"
+    params:
+        group_by = "country date ",
+        sequences_per_group = 20,
+        min_date = 1970
+
+    shell:
+        """
+        augur filter \
+            --sequences {input.sequences} \
+            --sequence-index {input.sequence_index} \
+            --metadata {input.metadata} \
+            --exclude {input.exclude} \
+            --output-sequences {output.sequences} \
+            --group-by {params.group_by} \
+            --exclude-where "subtype!=B"  \
+            --sequences-per-group {params.sequences_per_group} \
+            --min-date {params.min_date}
+        """
+
+
+rule align:
+    message: """aligning sequences to the reference using nextclade v3"""
+    input:
+        sequences = "results/filtered.fasta",
+        ref = reference,
+        annotation = annotation_gff3,
+        pjson = pjsonfile 
+    output:
+        alignment = "results/alignment.fasta",
+        translations = expand("results/translation_{gene}.fasta", gene=genes)
+    params:
+        translations = lambda w:"results/translation_{cds}.fasta"
+    threads: 4
+    shell:
+        """
+        nextclade3 run -j {threads} --input-ref {input.ref} \
+                   --input-pathogen-json {input.pjson} --input-annotation {input.annotation} \
+                   --output-fasta {output.alignment} --output-translations {params.translations} \
+                   --include-reference --output-csv results/nextclade.csv  \
+                   {input.sequences}
+        """
+
+rule mask_for_tree:
+    input:
+        sequences = "results/alignment.fasta",
+        mask = maskingfile
+    output:
+        masked = "results/masked.fasta"
+    shell:
+        """
+        augur mask --mask {input.mask} --sequences {input.sequences} --output {output.masked}
+        """
+
+rule tree:
+    message: "Building tree"
+    input:
+        alignment = "results/masked.fasta"
+    output:
+        tree = "results/tree_raw.nwk"
+    shell:
+        """
+        augur tree \
+            --alignment {input.alignment} \
+            --output {output.tree}
+        """
+
+rule refine:
+    message:
+        """
+        Refining tree
+          - estimate timetree
+          - use {params.coalescent} coalescent timescale
+          - estimate {params.date_inference} node dates
+          - filter tips more than {params.clock_filter_iqd} IQDs from clock expectation
+        """
+    input:
+        tree = "results/tree_raw.nwk",
+        alignment = "results/masked.fasta",
+        metadata = "data/metadata.tsv"
+    output:
+        tree = "results/tree.nwk",
+        node_data = "results/branch_lengths.json"
+    params:
+        coalescent = "opt",
+        date_inference = "marginal",
+        clock_filter_iqd = 4
+    shell:
+        """
+        augur refine \
+            --tree {input.tree} \
+            --alignment {input.alignment} \
+            --metadata {input.metadata} \
+            --output-tree {output.tree} \
+            --output-node-data {output.node_data} \
+            --timetree \
+            --coalescent {params.coalescent} \
+            --date-confidence \
+            --date-inference {params.date_inference} \
+            --clock-filter-iqd {params.clock_filter_iqd}  \
+            --stochastic-resolve
+        """
+        
+rule ancestral:
+    message: "Reconstructing ancestral sequences and mutations"
+    input:
+        tree = "results/tree.nwk",
+        alignment = "results/masked.fasta"
+    output:
+        node_data = "results/nt_muts.json"
+    params:
+        inference = "joint"
+    shell:
+        """
+        augur ancestral \
+            --tree {input.tree} \
+            --alignment {input.alignment} \
+            --output-node-data {output.node_data} \
+            --inference {params.inference}
+        """
+
+rule traits:
+    message: "Inferring ancestral traits for {params.columns!s}"
+    input:
+        tree = "results/tree.nwk",
+        metadata = "data/metadata.tsv"
+    output:
+        node_data = "results/traits.json",
+    params:
+        columns = "subtype country date Origin"
+    shell:
+        """
+        augur traits \
+            --tree {input.tree} \
+            --metadata {input.metadata} \
+            --output-node-data {output.node_data} \
+            --columns {params.columns} \
+            --confidence
+        """
+
+rule export:
+    message: "Exporting data files for for auspice"
+    input:
+        tree = "results/tree.nwk",
+        metadata = "data/metadata.tsv",
+        branch_lengths = "results/branch_lengths.json",
+        traits = "results/traits.json",
+        nt_muts = "results/nt_muts.json",
+#        aa_muts = rules.translate.output.node_data,
+        colors = colors,
+        lat_longs = lat_longs,
+        auspice_config = auspice_config
+    output:
+        auspice_json = "auspice/auspice.json",
+    shell:
+        """
+        augur export v2 \
+            --tree {input.tree} \
+            --metadata {input.metadata} \
+            --node-data {input.branch_lengths} {input.traits} {input.nt_muts}  \
+            --colors {input.colors} \
+            --lat-longs {input.lat_longs} \
+            --auspice-config {input.auspice_config} \
+            --include-root-sequence \
+            --output {output.auspice_json}
+        """
+rule clean:
+    shell:
+        """
+        rm -rf results
+        rm -r dataset/tree.json
+        """

@@ -22,19 +22,17 @@
     },      
     {
       "key": "date",
-      "title": "Sample Date",
+      "title": "Date",
       "type": "ordinal"
     }
   ],
   "filters": [
     "country",
-    "clade_membership",
     "Origin",
-    "LANL_subtype"
+    "subtype"
   ],
   "geo_resolutions": [
-    "country",
-    "region"
+    "country"
   ],
   "panels": [
      "tree",
@@ -45,9 +43,7 @@
     "map_triplicate": true
   },
   "display_defaults": {
-    "color_by": "clade_membership",
-    "distance_measure": "div",
-    "branch_label": "clade"
+    "color_by": "country"
   },
   "extensions": {
     "nextclade": {
